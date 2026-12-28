@@ -93,12 +93,19 @@ jobs:
           gh release download v1.4.1 --repo "$GITHUB_REPOSITORY" -p '*.apk' -p SHA256SUMS
           sha256sum -c --ignore-missing SHA256SUMS
           adb install Inlay-Thor-1.4.1.apk
-          IME=io.github.blakedoggo777.inlaythor/com.example.gridime.GridKeyboardService
+          for i in {1..20}; do
+            IME=$(adb shell ime list -a -s | tr -d '\r' | grep '^io.github.blakedoggo777.inlaythor/' | head -1 || true)
+            if [[ -n "$IME" ]]; then break; fi
+            sleep 1
+          done
+          adb shell ime list -a -s
+          test -n "$IME"
           adb shell ime enable "$IME"
           adb shell ime set "$IME"
+          sleep 2
           adb shell input keyevent 82
           adb shell am start -W -n org.example.searchtest/.Search
-          sleep 3
+          sleep 5
           function check_keyboard() {
             adb shell dumpsys input_method > status.txt
             grep -E 'mInputShown=|mCurId=|mShowRequested=|mInputStarted=' status.txt || true
@@ -122,5 +129,8 @@ jobs:
           if adb logcat -d -s TestKey:I | grep 'App received'; then exit 1; fi
       - if: failure()
         run: |
-          tail -20 emulator.log || true
+          adb shell dumpsys window | grep -E 'mCurrentFocus|mFocusedApp' || true
+          adb shell dumpsys input_method | grep -E 'mCurId=|mInputShown=|mImeWindowVis|mInputStarted=|mShowRequested=' || true
+          timeout 8 adb shell uiautomator dump /sdcard/fail.xml && adb shell cat /sdcard/fail.xml | head -c 2000 || true
+          tail -5 emulator.log || true
           timeout 6 adb logcat -d -s AndroidRuntime:E TestKey:I InputMethodManagerService:W | tail -60 || true
