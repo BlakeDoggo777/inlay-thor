@@ -1,0 +1,110 @@
+name: Android search field check
+on:
+  push:
+    paths: ['.github/workflows/check.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  controller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 14
+    steps:
+      - name: Prepare virtual Android 13 device
+        shell: bash
+        run: |
+          set -eu
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo setfacl -m u:$(whoami):rw /dev/kvm || sudo chown "$(whoami)" /dev/kvm
+          IMAGE='system-images;android-33;google_apis;x86_64'
+          sdkmanager --install 'emulator' "$IMAGE" > sdk.log
+          echo no | avdmanager create avd --force -n thor -k "$IMAGE"
+          "$ANDROID_HOME/emulator/emulator" -avd thor -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot > emulator.log 2>&1 &
+          for i in {1..150}; do
+            if [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ]]; then exit 0; fi
+            sleep 2
+          done
+          tail -40 emulator.log
+          exit 1
+      - name: Build an isolated search box
+        run: |
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          JAR=$(ls "$ANDROID_HOME"/platforms/android-*/android.jar | sort -V | tail -1)
+          cat > AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.example.searchtest">
+            <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="33"/>
+            <application><activity android:name=".Search" android:windowSoftInputMode="stateAlwaysVisible" android:exported="true"/></application>
+          </manifest>
+          EOF
+          cat > Search.java <<'EOF'
+          package org.example.searchtest;
+          public class Search extends android.app.Activity {
+            android.widget.EditText field;
+            public void onCreate(android.os.Bundle b) {
+              super.onCreate(b);
+              field = new android.widget.EditText(this);
+              field.setSingleLine(true);
+              field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+              field.setText("thor");
+              field.setSelection(4);
+              setContentView(field);
+              field.requestFocus();
+            }
+            public void onWindowFocusChanged(boolean focused) {
+              super.onWindowFocusChanged(focused);
+              if (focused) field.postDelayed(() -> getSystemService(android.view.inputmethod.InputMethodManager.class).showSoftInput(field, 0), 500);
+            }
+            public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+              android.util.Log.i("TestKey", "App received " + e.getKeyCode());
+              return super.dispatchKeyEvent(e);
+            }
+          }
+          EOF
+          javac -source 8 -target 8 -cp "$JAR" Search.java
+          "$BT/d8" --lib "$JAR" --min-api 29 Search.class
+          "$BT/aapt" package -f -M AndroidManifest.xml -I "$JAR" -F probe.apk
+          zip probe.apk classes.dex
+          keytool -genkeypair -keystore test.p12 -storepass changeit -keyalg RSA -alias test -dname 'CN=Ephemeral Test' -noprompt
+          "$BT/apksigner" sign --ks test.p12 --ks-pass pass:changeit probe.apk
+          adb install probe.apk
+      - name: Exercise the release APK with gamepad input
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download v1.4.1 --repo "$GITHUB_REPOSITORY" -p '*.apk' -p SHA256SUMS
+          sha256sum -c --ignore-missing SHA256SUMS
+          adb install Inlay-Thor-1.4.1.apk
+          IME=io.github.blakedoggo777.inlaythor/com.example.gridime.GridKeyboardService
+          adb shell ime enable "$IME"
+          adb shell ime set "$IME"
+          adb shell input keyevent 82
+          adb shell am start -W -n org.example.searchtest/.Search
+          sleep 3
+          function check_keyboard() {
+            adb shell dumpsys input_method > status.txt
+            grep -E 'mInputShown=|mCurId=|mShowRequested=|mInputStarted=' status.txt || true
+            grep -q "mInputShown=$1" status.txt
+          }
+          check_keyboard true
+          adb logcat -c
+          for cycle in 1 2; do
+            echo "Cycle $cycle: B"
+            adb shell input gamepad keyevent KEYCODE_BUTTON_B
+            sleep 1
+            check_keyboard false
+            echo "Cycle $cycle: A"
+            adb shell input gamepad keyevent KEYCODE_BUTTON_A
+            sleep 1
+            check_keyboard true
+          done
+          adb shell uiautomator dump /sdcard/check.xml
+          adb shell cat /sdcard/check.xml > field.xml
+          grep -o 'text="thor"[^>]*class="android.widget.EditText"' field.xml
+          if adb logcat -d -s TestKey:I | grep 'App received'; then exit 1; fi
+      - if: failure()
+        run: |
+          tail -20 emulator.log || true
+          adb logcat -d -s AndroidRuntime:E TestKey:I InputMethodManagerService:W | tail -60 || true
