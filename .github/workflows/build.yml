@@ -1,0 +1,202 @@
+name: Build Inlay Thor
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/build.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: dakingeman/inlay
+          ref: 97f8fb1d470da8578d2ee52b500c00fce9d9582b
+          persist-credentials: false
+      - name: Apply Thor changes
+        shell: python
+        run: |
+          from pathlib import Path
+          root = Path('app/src/main/java/com/example/gridime')
+          def edit(file, before, after):
+              p = Path(file)
+              s = p.read_text()
+              assert s.count(before) == 1, before
+              p.write_text(s.replace(before, after))
+
+          build = 'app/build.gradle.kts'
+          edit(build, 'applicationId = "io.github.dakingeman.inlay"', '// Thor variant, 2026-12-28\n        applicationId = "io.github.blakedoggo777.inlaythor"')
+          edit(build, 'versionCode = 7', 'versionCode = 8')
+          edit(build, 'versionName = "1.4.0"', 'versionName = "1.4.1"')
+          labels = Path('app/src/main/res/values/strings.xml')
+          labels.write_text('<!-- Thor labels, 2026-12-28 -->\n' + labels.read_text().replace('>Inlay', '>Inlay Thor'))
+          edit(root / 'SettingsActivity.kt', 'const val SOURCE_URL = "https://github.com/dakingeman/inlay"', '// Thor release source, 2026-12-28\n        const val SOURCE_URL = "https://github.com/BlakeDoggo777/inlay-thor"')
+          service = root / 'GridKeyboardService.kt'
+          marker = '    private var closeOnBUp = false'
+          edit(service, marker, marker + '''
+
+              // Thor, 2026-12-28. Only a controller dismissal arms a single reopen.
+              private val reopen = ReopenGate()
+              private fun activeEditor(): Boolean = currentInputConnection != null &&
+                  ((currentInputEditorInfo?.inputType ?: 0) and InputType.TYPE_MASK_CLASS) != 0
+
+              override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+                  if (!restarting) reopen.clear()
+                  super.onStartInput(attribute, restarting)
+              }
+
+              override fun onFinishInput() {
+                  reopen.clear()
+                  closeOnBUp = false
+                  super.onFinishInput()
+              }''')
+          marker = 'override fun onWindowShown() {'
+          edit(service, marker, marker + '\n        reopen.clear()')
+          marker = 'private fun keyDown(keyCode: Int, event: KeyEvent, rawCode: Int): Boolean {'
+          edit(service, marker, marker + '''
+                  if (reopen.down(rawCode, event.deviceId, event.repeatCount,
+                          keyCode == KeyEvent.KEYCODE_BUTTON_A && !event.isCanceled,
+                          { activeEditor() }, { requestShowSelf(0) })) return true''')
+          marker = 'private fun keyUp(keyCode: Int, event: KeyEvent, rawCode: Int): Boolean {'
+          edit(service, marker, marker + '\n        if (reopen.up(rawCode, event.deviceId)) return true')
+          edit(service, 'requestHideSelf(0)                       // the same quiet close as before', '''if (event.isCanceled) return true
+                              if (keyCode == KeyEvent.KEYCODE_BUTTON_B && activeEditor()) reopen.arm()
+                              requestHideSelf(0)''')
+          (root / 'ReopenGate.kt').write_text('''// Inlay Thor, GPL-3.0, 2026-12-28
+          package com.example.gridime
+
+          internal class ReopenGate {
+              private var armed = false
+              private var held: Pair<Int, Int>? = null
+              fun arm() { armed = true }
+              // A window may appear before the key is released. Still consume that release.
+              fun clear() { armed = false }
+              fun down(raw: Int, device: Int, repeat: Int, select: Boolean,
+                       editor: () -> Boolean, show: () -> Unit): Boolean {
+                  if (held != null && held == (raw to device)) {
+                      if (repeat > 0) return true
+                      held = null
+                  }
+                  if (!armed || repeat != 0) return false
+                  clear()
+                  if (!select || !editor()) return false
+                  held = raw to device
+                  show()
+                  return true
+              }
+              fun up(raw: Int, device: Int): Boolean {
+                  if (held == null || held != (raw to device)) return false
+                  held = null
+                  return true
+              }
+          }
+          ''')
+          tests = Path('app/src/test/java/com/example/gridime')
+          tests.mkdir(exist_ok=True, parents=True)
+          (tests / 'ReopenGateTest.kt').write_text('''// Inlay Thor, GPL-3.0, 2026-12-28
+          package com.example.gridime
+
+          import org.junit.Assert.*
+          import org.junit.Test
+
+          class ReopenGateTest {
+              private val gate = ReopenGate()
+              private var shows = 0
+              private fun press(select: Boolean = true, editor: Boolean = true, repeat: Int = 0) =
+                  gate.down(97, 4, repeat, select, { editor }, { shows++ })
+              @Test fun normalSelectPassesThrough() {
+                  assertFalse(press())
+                  assertFalse(gate.up(97, 4))
+              }
+              @Test fun reopenConsumesOneMappedPress() {
+                  gate.arm()
+                  assertTrue(press())
+                  gate.clear()
+                  assertTrue(press(repeat = 1))
+                  assertFalse(gate.up(97, 3))
+                  assertFalse(gate.up(96, 4))
+                  assertTrue(gate.up(97, 4))
+                  assertFalse(press())
+                  assertEquals(1, shows)
+              }
+              @Test fun losesFocusOrOpensByTouch() {
+                  gate.arm()
+                  gate.clear()
+                  assertFalse(press())
+                  gate.arm()
+                  assertFalse(press(editor = false))
+                  assertFalse(press())
+              }
+              @Test fun navigationCancelsReopen() {
+                  gate.arm()
+                  assertFalse(press(select = false))
+                  assertFalse(press())
+                  assertEquals(0, shows)
+              }
+          }
+          ''')
+      - name: Prepare complete source and patch
+        run: |
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          git add app
+          git diff --cached --check
+          git diff --cached > "$OUT/Inlay-Thor.patch"
+          git archive --prefix=Inlay-Thor/ -o "$OUT/Inlay-Thor-source.tar.gz" "$(git write-tree)"
+          cp LICENSE "$OUT/"
+      - name: Test keyboard and assemble APK
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:testDebugUnitTest --tests 'com.example.gridime.ReopenGateTest' :app:assembleRelease
+          grep '<testsuite ' app/build/test-results/testDebugUnitTest/*ReopenGateTest.xml
+          cp app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/out/compiled.apk"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: android
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: android
+      - name: Sign first release and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          APK=Inlay-Thor-1.4.1.apk
+          "$BT/zipalign" -f 4 compiled.apk aligned.apk
+          D=$(mktemp -d)
+          trap 'rm -rf "$D"' EXIT
+          echo 'MIIBojANBgkqhkiG9w0BAQEFAAOCAY8AMIIBigKCAYEAtgmLKj8/RSFsYNE2qDwq77YG59cK4/pdr1I5dAt4qPdIAyw9M0TBcgnSHRZTfg285XcJ0xFDO+JPa83gbbNDigeLPVKxvtWKCTXisv9Ym6uFXSO1IpJ/Ue6sRDW/M1WtKyAz6Wtsk5SK/OBRMaOUdEGRSy8VS/jCy5l4P8WthRrphz9JWfiDbszy72sdM+/egRL8U22XjVZMvyC8iXYsMvA5+l3UY2yH45f2zUAiy/Y62mz9GRwksLsjP4hpw6aRZTx/rSFj8/gCiKzL+pTk73gyHYIeYS+Q7usjIzCU6Fczr9pQ0KkSSe5aT9SYQniHhRO5aub2BGKmbo50NQvFeOJq/S8R3EaIsMecBmsCCKCFhInYgEHHALKMG/hF6X04LEuA34m7qr7dsHq3nmtcla8k2zJqqg9mxYBjZlB1GdpG61GGBg8BH9Zw7fKXUUjygEPEjri/jYew7kdu32TnNV8QunaF8AJzSbE9OkFs6diX4Eb0zNfSA0a1U9GvvB63AgMBAAE=' | base64 -d > "$D/pub.der"
+          echo "79df8c9ffeb8837abd1ccc5e57b0939b33f7a05bbc2b2cdedec6b83598a20693  $D/pub.der" | sha256sum -c -
+          openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:prime256v1 -out "$D/sign.key"
+          openssl pkcs8 -topk8 -nocrypt -in "$D/sign.key" -outform DER -out "$D/sign.pk8"
+          openssl req -new -x509 -key "$D/sign.key" -sha256 -subj '/CN=Inlay Thor/' -days 10000 -out "$D/sign.pem"
+          openssl pkeyutl -encrypt -pubin -keyform DER -inkey "$D/pub.der" -in "$D/sign.pk8" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -out "$D/wrapped"
+          test "$(stat -c %s "$D/wrapped")" = 384
+          "$BT/apksigner" sign --key "$D/sign.pk8" --cert "$D/sign.pem" --out "$APK" aligned.apk
+          "$BT/apksigner" verify --verbose --print-certs "$APK"
+          "$BT/aapt" dump badging "$APK" > badging.txt
+          grep -F "package: name='io.github.blakedoggo777.inlaythor'" badging.txt
+          grep -F "application-label:'Inlay Thor'" badging.txt
+          if grep -F 'android.permission.INTERNET' badging.txt; then exit 1; fi
+          unzip -tq "$APK"
+          sha256sum "$APK" *.patch *.tar.gz | tee SHA256SUMS
+          echo "WrappedBackup=$(base64 -w0 < "$D/wrapped")"
+          echo "PublicSigningCertificate=$(base64 -w0 < "$D/sign.pem")"
+      - name: Publish for Obtainium
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create v1.4.1 Inlay-Thor-1.4.1.apk SHA256SUMS LICENSE Inlay-Thor.patch Inlay-Thor-source.tar.gz --target "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" --title 'Inlay Thor 1.4.1' --notes 'Unofficial build based on [Inlay 1.4.0](https://github.com/dakingeman/inlay) under GPLv3. Install alongside Inlay, enable Inlay Thor and choose it as your keyboard. Press Close (B), then Select (A) while the same field is focused. The first press only reopens the keyboard. Requires the host app to keep the editor active and pass the button through. The complete modified source is in Inlay-Thor-source.tar.gz.'
