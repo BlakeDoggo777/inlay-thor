@@ -19,7 +19,10 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           sudo setfacl -m u:$(whoami):rw /dev/kvm || sudo chown "$(whoami)" /dev/kvm
           IMAGE='system-images;android-33;google_apis;x86_64'
-          sdkmanager --install 'emulator' "$IMAGE" > sdk.log
+          export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          ls "$ANDROID_HOME/"
+          sdkmanager --install 'platform-tools' 'emulator' "$IMAGE" > sdk.log
           echo no | avdmanager create avd --force -n thor -k "$IMAGE"
           "$ANDROID_HOME/emulator/emulator" -avd thor -no-window -gpu swiftshader_indirect -no-audio -no-boot-anim -no-snapshot > emulator.log 2>&1 &
           for i in {1..150}; do
@@ -74,6 +77,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
+          for i in {1..60}; do
+            if gh release view v1.4.1 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
+            sleep 5
+          done
           gh release download v1.4.1 --repo "$GITHUB_REPOSITORY" -p '*.apk' -p SHA256SUMS
           sha256sum -c --ignore-missing SHA256SUMS
           adb install Inlay-Thor-1.4.1.apk
